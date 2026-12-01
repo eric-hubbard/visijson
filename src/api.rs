@@ -4,7 +4,9 @@
 //!   GET    /doc[/{path}]?raw=true   read (plain by default, raw shows formulas)
 //!   PUT    /doc[/{path}]            set value
 //!   POST   /doc[/{path}]            append to array
-//!   PATCH  /doc[/{path}]            RFC 6902 subset: add/replace/remove/test
+//!   PATCH  /doc[/{path}]            RFC 6902 JSON Patch (array body; subset:
+//!                                   add/replace/remove/test) or RFC 7396
+//!                                   JSON Merge Patch (object body)
 //!   DELETE /doc/{path}              remove
 //!   POST   /txn                     {"ops": [...], "conditions": [...]}
 //!   GET    /formulas                every formula in the document
@@ -15,6 +17,9 @@
 //!                                   churn never touches /doc subscribers
 //!                                   or the WAL; carries the doc store's
 //!                                   version at /info/doc/version
+//!
+//! Writes on document paths honor `If-Match` / `If-Unmodified-Since` (412 on
+//! failure); see `write_conditions`.
 //!
 //! GET on a document path is fully content-negotiated: a WebSocket upgrade
 //! subscribes to that path (snapshot, then ordered changes — event format
