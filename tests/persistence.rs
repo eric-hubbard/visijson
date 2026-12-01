@@ -146,6 +146,30 @@ fn formulas_survive_recovery_and_keep_recomputing() {
 }
 
 #[test]
+fn js_formulas_survive_recovery_and_keep_recomputing() {
+    let dir = TempDir::new().unwrap();
+    let expr = "js(a = /a, b = /b) { return a.map(x => x * b) }";
+    {
+        let store = open(dir.path());
+        store.put("/a", json!([1, 2])).unwrap();
+        store.put("/b", json!(3)).unwrap();
+        store.put("/f", json!({"$formula": expr})).unwrap();
+        store.snapshot().unwrap();
+        store.put("/b", json!(4)).unwrap(); // post-snapshot, WAL-only
+        assert_eq!(store.get("/f").unwrap(), Some(json!([4, 8])));
+    }
+
+    let store = open(dir.path());
+    assert_eq!(store.get("/f").unwrap(), Some(json!([4, 8])));
+    assert_eq!(
+        store.get_raw("/f").unwrap().unwrap()["$formula"],
+        json!(expr)
+    );
+    store.put("/a", json!([5])).unwrap();
+    assert_eq!(store.get("/f").unwrap(), Some(json!([20])));
+}
+
+#[test]
 fn recovery_is_deterministic_across_repeated_restarts() {
     let dir = TempDir::new().unwrap();
     {
