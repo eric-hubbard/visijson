@@ -1,7 +1,8 @@
 //! Durability: an append-only, segmented WAL of committed ops plus periodic
 //! snapshots, written by a dedicated writer thread with group commit.
 //!
-//! - WAL: one JSON line per commit: `{"version": N, "ops": [...]}`, in strict
+//! - WAL: one JSON line per commit: `{"version": N, "time_ms": T, "ops":
+//!   [...]}` (plus `"actor"` when the committer is known), in strict
 //!   version order. Commits enqueue their record under the Hub's publication
 //!   lock (so channel order == version order) and the writer thread drains
 //!   the channel in batches: write + flush every queued record, then one
@@ -16,7 +17,8 @@
 //! - Failure: a write/fsync error poisons the writer — every waiting and
 //!   subsequent commit fails with `WalBroken` and nothing past the failure
 //!   is broadcast. Restart recovers to the last durable record.
-//! - Snapshot: `snapshot.json` = `{"version": N, "root": <raw tree>}`, written
+//! - Snapshot: `snapshot.json` = `{"version": N, "time_ms": T, "root": <raw
+//!   tree>, "mods": <per-path validator dump>}`, written
 //!   to a temp file and atomically renamed. The publication lock is held only
 //!   long enough to pin the state and enqueue a segment rotation; sealed
 //!   segments are deleted after the rename lands.

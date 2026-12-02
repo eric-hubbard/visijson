@@ -43,9 +43,17 @@ Features:
   commit that touched *that subtree*) and `Last-Modified`; `If-None-Match`
   and `If-Modified-Since` answer `304`. A write elsewhere in the document
   does not invalidate your path
+- **Conditional writes** — `If-Match` / `If-Unmodified-Since` on any write
+  turn the read validators into preconditions (`412` when the subtree moved)
 - **Durability** — append-only WAL (one JSON line per commit) + periodic
   snapshots with atomic rotation; recovery on startup replays snapshot + WAL,
   tolerating a torn WAL tail
+- **Typed fast lane** — `put_typed` for any `Serialize` type, and
+  `#[derive(Document)]` + `TypedMount` for native struct diffing
+- **Users and permissions** (opt-in, `AUTH=on`) — principals, passwords,
+  scoped API keys, sessions, and per-path grants
+- **Two built-in clients** — an embedded web UI and a terminal UI
+  (`visijson-tui`)
 
 ## Layout
 
@@ -57,6 +65,15 @@ Features:
 | `subscriptions` | Ordered event publication (`Hub`), path relevance |
 | `formulas` | Expression parser/evaluator, dependency graph, topo re-eval |
 | `persistence` | WAL append/replay, snapshot write/rotate, recovery |
+| `meta` | Per-path modification index (`ModIndex`) behind `ETag` / `Last-Modified` and write preconditions |
+| `typed` | The typed fast lane: `to_node`, `Document`, `TypedMount` |
+| `auth` | Principals, credentials, sessions, grants, and the `/auth/...` endpoints |
+| `stats` | Always-on operational counters (`Store::stats()`) |
+
+The repository is a three-crate workspace: the store (this crate),
+`derive/` (`visijson-derive`, the `#[derive(Document)]` proc macro,
+re-exported through `typed`), and `tui/` (`visijson-tui`, a terminal client
+that speaks only the HTTP API — see "Terminal UI").
 
 ## Live web UI
 
@@ -76,10 +93,14 @@ serves the UI, which then subscribes to the same URL over WebSocket and:
 
 The server also maintains liveness metadata at `/info` — a **sibling** of
 `/doc`, backed by its own in-memory store — wall-clock time (RFC 3339),
-epoch millis, uptime, and start time, rewritten once per second
-(`INFO_TICK_SECS`, `0` disables). It gets the same content negotiation:
-open `/info` in a browser for a live heartbeat, `GET /info/time` as a
-liveness probe, or subscribe to `ws://…/info`. It is read-only over HTTP,
+epoch millis, uptime, start time, and the document store's current version
+and commit time (`/info/doc/version`, `/info/doc/time_ms`), rewritten once
+per second (`INFO_TICK_SECS`, `0` disables). It gets the same content
+negotiation: open `/info` in a browser for a live heartbeat,
+`GET /info/time` as a liveness probe, or subscribe to `ws://…/info`.
+`/info/doc/version` can trail a live commit by up to one tick; the
+authoritative version of a write is in its commit response, `ETag`, or
+subscription event. It is read-only over HTTP (writes answer `405`),
 and because it is a separate store, document subscribers never see the
 ticker churn and it never touches the WAL — leverage it if you want it,
 ignore it if you don't.
@@ -92,6 +113,25 @@ DATA_DIR=none cargo run         # pure in-memory
 ADDR=0.0.0.0:9000 SNAPSHOT_SECS=10 DATA_DIR=/var/lib/jds cargo run
 AUTH=on cargo run               # users + permissions (see "Users and permissions")
 ```
+
+Environment variables (all read in `src/main.rs`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ADDR` | `127.0.0.1:8080` | Listen address |
+| `DATA_DIR` | `./data` | Directory for the WAL and snapshots; `none` disables persistence |
+| `DURABILITY` | `sync` | What a write ack promises: `sync` (record fsynced), `async` (record written; fsync still runs per batch but acks don't wait), `nofsync` (written, never fsynced) |
+| `SNAPSHOT_SECS` | `30` | Periodic snapshot interval; `0` disables |
+| `INFO_TICK_SECS` | `1` | `/info` heartbeat interval; `0` disables |
+| `REBASE` | on | `0` / `false` / `off` disables the lost-CAS rebase fast path (see "Consistency model") |
+| `AUTH` | off | `on` / `1` / `true` enables users and permissions |
+| `SESSION_TTL_SECS` | `604800` (7 days) | Session lifetime (with `AUTH=on`) |
+| `COOKIE_SECURE` | off | `1` / `true` marks the session cookie `Secure` (set behind TLS) |
+| `RUST_LOG` | `info` | Log filter |
+
+The data directory holds an exclusive advisory `LOCK` file: a second
+process pointed at the same directory fails to start ("already locked by
+another visijson process") instead of corrupting the log.
 
 ## API tour
 
@@ -121,10 +161,19 @@ curl -X POST localhost:8080/txn -H 'content-type: application/json' -d '{
   "conditions": [{"path": "/bal", "expected": 100}]
 }'
 
+# Guarded write: the ETag of a read is a precondition for the write
+# (412 if the subtree changed in between — see "Conditional requests")
+curl -X PUT localhost:8080/doc/users/alice/age -H 'if-match: "4"' \
+  -d '33' -H 'content-type: application/json'
+
 # Formulas: write an object with "$formula"; reads return the computed value
 curl -X PUT localhost:8080/doc/total -d '{"$formula": "sum(/cart/prices) * 1.08"}' -H 'content-type: application/json'
 curl localhost:8080/doc/total                      # computed number
 curl 'localhost:8080/doc/total?raw=true'           # {"$formula": ..., "$value": ...}
+
+# Every formula in the document (path + expression), sorted by path
+curl localhost:8080/formulas
+# → {"formulas":[{"expr":"sum(/cart/prices) * 1.08","path":"/total"}],"version":7}
 
 # Subscribe by upgrading the document URL itself: snapshot first, then
 # RFC 6902 patches relative to the subscription root — pipe them into any
@@ -142,11 +191,14 @@ websocat --protocol merge-patch ws://localhost:8080/doc/users/alice
 # → {"type":"change","version":6,"merge":{"age":33,"nick":null}}
 
 # Same subscription over SSE — new EventSource("/doc/users/alice") in a
-# browser, or curl. Commit versions double as SSE event ids.
+# browser, or curl. Frames are named (`event: snapshot` / `event: change`,
+# matching the payload's "type"), and commit versions double as SSE event ids.
 curl -N -H 'accept: text/event-stream' localhost:8080/doc/users/alice
+# → event: snapshot
 # → id: 3
 # → data: {"type":"snapshot","version":3,"path":"/users/alice","exists":true,"value":{...}}
 # →
+# → event: change
 # → id: 4
 # → data: {"type":"change","version":4,"patch":[...]}
 
@@ -154,6 +206,27 @@ curl -N -H 'accept: text/event-stream' localhost:8080/doc/users/alice
 # headers, so it always gets the json-patch default)
 curl -N -H 'accept: text/event-stream;patch=merge-patch' localhost:8080/doc/users/alice
 ```
+
+**Consuming SSE in a browser.** Because the frames are named, they never
+fire `EventSource.onmessage` — listen per event name:
+
+```js
+const es = new EventSource("/doc/users/alice");
+es.addEventListener("snapshot", e => { /* JSON.parse(e.data).value is the whole subtree */ });
+es.addEventListener("change",   e => { /* JSON.parse(e.data).patch is an RFC 6902 patch */ });
+```
+
+A subscriber that falls behind the broadcast buffer is resynced with a
+fresh `snapshot` whose payload carries `"resync": true` (WebSocket and SSE
+alike), never a gapped stream.
+
+**Reconnects resume.** `EventSource` reconnects with `Last-Event-ID` set to
+the last id it saw — a commit version. If the subscribed subtree has not
+been modified since that version, the stream simply continues with **no
+snapshot**: the client is already current, and the next frame is the next
+`change`. Otherwise the reconnect gets a fresh snapshot marked
+`"resync": true`. (A first connect, with no `Last-Event-ID`, gets a plain
+unmarked snapshot.)
 
 Formula grammar: `+ - * /`, parentheses, unary minus, numeric and string
 (`'...'` / `"..."`) literals, pointer references (`/a/b`), and
@@ -168,6 +241,12 @@ subtree at `scope`; the scope pointer doubles as the formula's dependency,
 so it re-evaluates exactly when that subtree changes. The program must
 produce a single value — wrap streams in `[...]`. More engines can slot in
 as sibling functions later (`jmes(...)` is reserved for JMESPath).
+
+Both arguments are ordinary formula expressions. The scope is usually a
+pointer, and the program usually a string literal, but the program may be
+any expression that evaluates to a string — including another `jq(...)`
+call that builds the program text. Every pointer referenced anywhere in
+the expression, nested calls included, is a dependency of the formula.
 
 [jaq]: https://github.com/01mf02/jaq
 
@@ -244,7 +323,7 @@ formula at it.
 The common types re-export at the crate root:
 
 ```rust
-use visijson::{Store, StoreConfig, Op, Condition, Document, TypedMount};
+use visijson::{Store, StoreConfig, Durability, Op, Condition, Document, TypedMount};
 ```
 
 **Open a store** — `Store::in_memory()` for no persistence, or:
@@ -252,11 +331,19 @@ use visijson::{Store, StoreConfig, Op, Condition, Document, TypedMount};
 ```rust
 let store = Store::open(StoreConfig {
     data_dir: Some("/var/lib/jds".into()),  // None disables persistence
-    fsync: true,                            // per-commit WAL fsync
-    max_retries: 64,                        // transaction retry budget
+    durability: Durability::Sync,           // what a commit ack promises
+    max_retries: 64,                        // retry budget (CAS races, transactions)
+    rebase_on_conflict: true,               // lost-CAS rebase fast path
 })?;                                        // recovers snapshot + WAL
 store.snapshot()?;                          // write a snapshot, rotate the WAL
 ```
+
+`StoreConfig::default()` is in-memory, `Durability::Sync`, 64 retries,
+rebase on — so `StoreConfig { data_dir: Some(dir), ..Default::default() }`
+is the usual persistent store. `Durability` is `Sync` (ack after fsync),
+`Async` (ack after the record is written; fsync still runs per batch), or
+`NoFsync` (never fsync). Opening takes an exclusive `LOCK` file in
+`data_dir`, so a directory can back only one open store at a time.
 
 **Read** — lock-free against the current root:
 
@@ -282,6 +369,17 @@ store.remove("/a/b")?;
 store.commit(ops, &conditions)?;              // batch of Ops + preconditions
 ```
 
+A write that changes nothing (re-putting an identical value) is elided:
+no new version, no WAL record, no event — `CommitInfo` reports the
+current version and empty `changed_paths`. Preconditions come in two
+flavors: `Condition::value(path, expected)` (the value must match, or be
+absent for `None`; failure is `StoreError::Conflict`) and
+`Condition::unmodified_since_version(path, version)` (the subtree must
+not have been modified after that version; failure is
+`StoreError::PreconditionFailed`). `store.last_modified(path)?` returns
+the `Stamp { version, time_ms }` such a condition is checked against, and
+`store.stats()` returns the operational counters.
+
 **Optimistic transactions** — read-set validation with automatic retry:
 
 ```rust
@@ -303,7 +401,11 @@ while let Ok(ev) = rx.recv().await {
 ```
 
 **Embed the HTTP server** (optional): `api::router(doc, info)` is an axum
-`Router`; `api::spawn_info_ticker(info, period)` runs the heartbeat.
+`Router` over two stores — the document and the `/info` namespace
+(`Store::in_memory()` is fine for the latter);
+`api::router_with_auth(doc, info, Some(auth))` adds users and permissions.
+`api::spawn_info_ticker(info, doc, period)` runs the heartbeat, writing
+the liveness metadata (including `doc`'s version) into `info`.
 
 Lower-level tree tools live in `visijson::model`: `Pointer`,
 path-copy `get_at`/`set_at`/`insert_at`/`remove_at` on any root,
@@ -366,6 +468,53 @@ every replayed commit — and always errs newer than the truth, so a stale
 `304` is impossible; the cost of imprecision is only a needless refetch.
 The same applies if the index hits its size cap and collapses to
 whole-store validators.
+
+### Conditional writes
+
+The same validators guard writes (PUT, POST, PATCH, DELETE), so a
+read-modify-write over HTTP cannot lose a concurrent update:
+
+```sh
+curl -i localhost:8080/doc/players/u1          # → ETag: "742"
+curl -X PUT localhost:8080/doc/players/u1 -H 'if-match: "742"' \
+  -H 'content-type: application/json' -d '{"name": "Ann", "age": 31}'
+# → 200 if /players/u1 is unmodified since version 742
+# → 412 Precondition Failed if anything in that subtree changed since
+```
+
+- `If-Match: "<etag>"` means "unmodified since that version" — the ETag
+  *is* the subtree's last-modified version (a `?raw=true` ETag works too).
+  A list matches on its newest version; `*` imposes no constraint.
+- `If-Unmodified-Since: <HTTP-date>` is the timestamp equivalent, at the
+  header's one-second granularity.
+- The check runs inside the commit, atomically with the write. Like the
+  read validators it can only err toward "modified": a spurious `412`
+  (refetch and retry) is possible, a spurious pass is not.
+- `/txn` reaches the same machinery per condition, on any path:
+  `{"path": "/players/u1", "unmodified_version": 742}` or
+  `"unmodified_ms": <epoch millis>` — failure is `412`, where a failed
+  value condition (`"expected"`) is `409`.
+
+## Terminal UI
+
+`tui/` is `visijson-tui`, a [ratatui] client for a running server. It
+speaks only the HTTP API — live updates over SSE (patches applied to a
+local mirror, `Last-Event-ID` resume on reconnect), edits through
+PUT/POST/DELETE guarded by `If-Match`, so a concurrent change surfaces as
+a conflict instead of a lost update.
+
+```sh
+cargo run -p visijson-tui                             # http://127.0.0.1:8080
+cargo run -p visijson-tui -- http://host:9000
+cargo run -p visijson-tui -- --check [URL]            # headless: connect, print state, exit
+cargo run -p visijson-tui -- --token vjk_… [URL]      # or VISIJSON_TOKEN=…, for AUTH=on servers
+```
+
+Keys: `↑`/`k` `↓`/`j` move · `←`/`h` `→`/`l`/`Enter` fold/unfold ·
+`e` edit (`=expr` makes a formula, other input is JSON, bare words become
+strings) · `a` add a child · `d` delete · `g`/`G` top/bottom · `q` quit.
+
+[ratatui]: https://ratatui.rs
 
 ## Users and permissions
 
@@ -440,7 +589,7 @@ under it, on `/` it also manages principals).
   `SESSION_TTL_SECS` defaults to 7 days.
 - Every WAL record carries the committing principal as `actor`.
 
-The TUI takes `--token` / `VISIJSON_TOKEN`. Full endpoint list:
+The TUI takes `--token` / `VISIJSON_TOKEN` (see "Terminal UI"). Full endpoint list:
 `src/auth/http.rs`; the design and its remaining phases (OIDC/Google,
 Facebook, passkeys, account linking, mTLS, formula ownership): `TODO.md` #6.
 
