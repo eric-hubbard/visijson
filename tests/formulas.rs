@@ -324,6 +324,178 @@ fn jq_view_depending_on_own_scope_is_a_cycle() {
     assert!(matches!(err, StoreError::FormulaCycle(_)), "got {err:?}");
 }
 
+// ------------------------------------------------------- JavaScript engine
+
+#[test]
+fn js_combines_several_parts_of_the_document() {
+    let store = Store::in_memory();
+    store
+        .put(
+            "/bugzilla",
+            json!({"b1": {"owner": "joe", "open": true}, "b2": {"owner": "amy", "open": false}}),
+        )
+        .unwrap();
+    store.put("/team/lead", json!({"name": "joe"})).unwrap();
+    store.put("/limit", json!(1)).unwrap();
+    store
+        .put(
+            "/report",
+            formula(
+                "js(bugs = /bugzilla, lead = /team/lead, limit = /limit) {
+                    const mine = Object.values(bugs).filter(b => b.open && b.owner == lead.name);
+                    if (mine.length >= limit) return { lead: lead.name, open: mine.length };
+                }",
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        store.get("/report").unwrap(),
+        Some(json!({"lead": "joe", "open": 1}))
+    );
+    // Falling off the end of the body is null, not an error.
+    store.put("/limit", json!(5)).unwrap();
+    assert_eq!(store.get("/report").unwrap(), Some(json!(null)));
+    // The raw form keeps the expression text for round-tripping.
+    let raw = store.get_raw("/report").unwrap().unwrap();
+    assert!(raw["$formula"].as_str().unwrap().starts_with("js(bugs = "));
+}
+
+#[test]
+fn js_reevaluates_when_any_parameter_changes_only() {
+    let store = Store::in_memory();
+    store.put("/a/n", json!(1)).unwrap();
+    store.put("/b", json!(10)).unwrap();
+    store.put("/other", json!(0)).unwrap();
+    store
+        .put("/out", formula("js(a = /a, b = /b) { return a.n + b }"))
+        .unwrap();
+    assert_eq!(store.get("/out").unwrap(), Some(json!(11)));
+
+    // A write below the first parameter's subtree.
+    let info = store.put("/a/n", json!(2)).unwrap();
+    assert!(info.changed_paths.contains(&"/out".to_string()));
+    assert_eq!(store.get("/out").unwrap(), Some(json!(12)));
+
+    // A write to the second parameter.
+    let info = store.put("/b", json!(20)).unwrap();
+    assert!(info.changed_paths.contains(&"/out".to_string()));
+    assert_eq!(store.get("/out").unwrap(), Some(json!(22)));
+
+    // Writes to neither leave the formula untouched.
+    let info = store.put("/other", json!(1)).unwrap();
+    assert_eq!(info.changed_paths, vec!["/other"]);
+}
+
+#[test]
+fn js_chains_with_other_formulas() {
+    let store = Store::in_memory();
+    store
+        .put("/players", json!({"u1": {"age": 20}, "u2": {"age": 30}}))
+        .unwrap();
+    store
+        .put("/ages", formula("jq(/players, '[.[] | .age]')"))
+        .unwrap();
+    // Reads the jq formula's computed value, and is read by arithmetic.
+    store
+        .put(
+            "/oldest",
+            formula("js(ages = /ages) { return Math.max(...ages) }"),
+        )
+        .unwrap();
+    store.put("/next", formula("/oldest + 1")).unwrap();
+    assert_eq!(store.get("/next").unwrap(), Some(json!(31)));
+
+    let info = store.put("/players/u3/age", json!(41)).unwrap();
+    for p in ["/ages", "/oldest", "/next"] {
+        assert!(info.changed_paths.contains(&p.to_string()), "missing {p}");
+    }
+    assert_eq!(store.get("/next").unwrap(), Some(json!(42)));
+}
+
+#[test]
+fn js_errors_surface_and_heal() {
+    let store = Store::in_memory();
+    // A missing parameter is `undefined`; using it blindly is a TypeError
+    // that heals when the path appears.
+    store
+        .put("/name", formula("js(p = /player) { return p.name }"))
+        .unwrap();
+    let v = store.get("/name").unwrap().unwrap();
+    assert!(
+        v.as_str().unwrap().starts_with("#ERR: js: TypeError"),
+        "got {v}"
+    );
+    store.put("/player", json!({"name": "alice"})).unwrap();
+    assert_eq!(store.get("/name").unwrap(), Some(json!("alice")));
+
+    // ...and a body may handle the missing case itself.
+    store
+        .put(
+            "/safe",
+            formula("js(p = /nobody) { return p === undefined ? 'n/a' : p.name }"),
+        )
+        .unwrap();
+    assert_eq!(store.get("/safe").unwrap(), Some(json!("n/a")));
+
+    // A broken or runaway body is an #ERR value, not a rejected commit, and
+    // the store keeps working.
+    store.put("/broken", formula("js() { return ][ }")).unwrap();
+    let v = store.get("/broken").unwrap().unwrap();
+    assert!(
+        v.as_str().unwrap().starts_with("#ERR: js: SyntaxError"),
+        "got {v}"
+    );
+    store
+        .put("/spin", formula("js(n = /n) { while (n > 0) {} return n }"))
+        .unwrap();
+    assert_eq!(store.get("/spin").unwrap(), Some(json!(null)));
+    store.put("/n", json!(1)).unwrap();
+    let v = store.get("/spin").unwrap().unwrap();
+    assert!(
+        v.as_str().unwrap().contains("instruction budget"),
+        "got {v}"
+    );
+    store.put("/n", json!(0)).unwrap();
+    assert_eq!(store.get("/spin").unwrap(), Some(json!(0)));
+}
+
+#[test]
+fn js_parameter_containing_the_formula_is_a_cycle() {
+    let store = Store::in_memory();
+    store.put("/players/u1/name", json!("alice")).unwrap();
+    for expr in [
+        "js(p = /players) { return Object.keys(p) }",
+        "js(a = /other, me = /players/view) { return me }",
+    ] {
+        let err = store.put("/players/view", formula(expr)).unwrap_err();
+        assert!(matches!(err, StoreError::FormulaCycle(_)), "got {err:?}");
+    }
+    // Two JavaScript formulas reading each other.
+    store.put("/f", formula("js(g = /g) { return g }")).unwrap();
+    let err = store
+        .put("/g", formula("js(f = /f) { return f }"))
+        .unwrap_err();
+    assert!(matches!(err, StoreError::FormulaCycle(_)), "got {err:?}");
+}
+
+#[test]
+fn js_malformed_header_rejects_the_commit() {
+    let store = Store::in_memory();
+    for expr in [
+        "js(a) { return a }",
+        "js(a = 5) { return a }",
+        "js(a = /x) return a",
+        "1 + js(a = /x) { return a }",
+    ] {
+        let err = store.put("/f", formula(expr)).unwrap_err();
+        assert!(
+            matches!(err, StoreError::FormulaParse { .. }),
+            "{expr}: got {err:?}"
+        );
+    }
+    assert_eq!(store.get("/f").unwrap(), None);
+}
+
 // ------------------------------------------------- formula index maintenance
 
 #[test]

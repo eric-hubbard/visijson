@@ -46,7 +46,9 @@ language. Query engines are formula functions of the form
 `engine(scope, 'program')` — the scope pointer *is* the dependency, so
 re-evaluation and cycle detection never inspect the program text.
 `jq(/players, '…')` (via jaq) is implemented; `jmes(...)` is reserved so
-JMESPath (guaranteed-terminating) can slot in beside it later. Update
+JMESPath (guaranteed-terminating) can slot in beside it later.
+JavaScript formulas (`js(a = /x, b = /y) { ... }`, via Boa) take several
+named scopes at once; multi-input jq is tracked separately (#2). Update
 timing is *within* the commit, like all formulas. Prefer keyed
 (`map_values`) view shapes over arrays — stable keys keep subscription
 diffs small.

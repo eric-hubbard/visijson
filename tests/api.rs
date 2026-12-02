@@ -246,6 +246,33 @@ async fn formulas_over_rest() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 422);
+
+    // JavaScript formulas evaluate inside the request's commit.
+    let resp = client
+        .put(format!("{base}/doc/js"))
+        .json(&json!({"$formula": "js(a = /a, d = /double) { return `${a} doubles to ${d}` }"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "got {}", resp.status());
+    let v: Value = client
+        .get(format!("{base}/doc/js"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v, json!("6 doubles to 12"));
+
+    // A malformed parameter list is a parse error → 400.
+    let resp = client
+        .put(format!("{base}/doc/js"))
+        .json(&json!({"$formula": "js(a) { return a }"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
 }
 
 #[tokio::test]

@@ -19,6 +19,13 @@
 //! stream outputs in `[...]`. Other engines can slot in as sibling functions
 //! later (`jmes(...)` is reserved for JMESPath).
 //!
+//! JavaScript formulas are a second, whole-expression form (see `js.rs`):
+//!   js(name = /pointer, ...) { function body }
+//! Each parameter is bound to the plain value at its pointer (`undefined` if
+//! nothing is there) and the body's return value is the result. The
+//! parameter pointers are the dependencies. The form stands alone: it cannot
+//! be combined with the operators and functions above.
+//!
 //! On every commit, formulas whose dependencies overlap the changed paths are
 //! re-evaluated in topological order; cycles reject the commit.
 
@@ -30,6 +37,7 @@ use imbl::{OrdMap, OrdSet};
 use serde_json::{Number, Value};
 
 use crate::error::{Result, StoreError};
+use crate::js::{self, JsFormula};
 use crate::model::{
     from_value, get_at, nodes_equal, set_at, to_plain_value, walk, FormulaNode, Node, Pointer,
 };
@@ -42,6 +50,7 @@ pub enum Expr {
     Neg(Box<Expr>),
     Bin(BinOp, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
+    Js(Arc<JsFormula>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -271,6 +280,9 @@ pub fn parse(expr: &str) -> Result<Expr> {
         expr: expr.to_string(),
         msg,
     };
+    if js::is_js_formula(expr) {
+        return js::parse(expr).map(|f| Expr::Js(Arc::new(f))).map_err(err);
+    }
     let toks = lex(expr).map_err(err)?;
     let mut p = Parser { toks, pos: 0 };
     let ast = p.expr().map_err(err)?;
@@ -299,6 +311,7 @@ pub fn dependencies(ast: &Expr) -> Vec<Pointer> {
                     rec(a, out);
                 }
             }
+            Expr::Js(f) => out.extend(f.params.iter().map(|(_, p)| p.clone())),
         }
     }
     rec(ast, &mut deps);
@@ -314,6 +327,14 @@ fn eval(ast: &Expr, root: &Arc<Node>) -> std::result::Result<Value, String> {
         Expr::Ref(p) => {
             let node = get_at(root, p).ok_or_else(|| format!("missing reference {p}"))?;
             Ok(to_plain_value(&node))
+        }
+        Expr::Js(f) => {
+            let args = f
+                .params
+                .iter()
+                .map(|(_, p)| get_at(root, p).map(|node| to_plain_value(&node)))
+                .collect();
+            js::eval(f, args)
         }
         Expr::Neg(a) => num_to_value(-eval_num(a, root)?),
         Expr::Bin(op, a, b) => {
