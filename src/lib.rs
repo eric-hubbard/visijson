@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod error;
 pub mod formulas;
+pub mod js;
 pub mod meta;
 pub mod model;
 pub mod persistence;

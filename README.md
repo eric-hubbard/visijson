@@ -37,6 +37,8 @@ Features:
   (cycles reject the commit); embedded **jq** (`jq(/scope, 'program')` via
   jaq) for projections and reshaping — extract `[.[] | .name]` slices or
   `map_values({name, age})` keyed views of a subtree
+  — and embedded **JavaScript** (`js(a = /x, b = /y) { ... }`) for logic
+  over several parts of the document at once
 - **HTTP caching** — every read carries an `ETag` (the version of the last
   commit that touched *that subtree*) and `Last-Modified`; `If-None-Match`
   and `If-Modified-Since` answer `304`. A write elsewhere in the document
@@ -262,6 +264,59 @@ curl -X PUT localhost:8080/doc/roster -H 'content-type: application/json' \
 # Engines compose with the numeric functions
 #   sum(jq(/players, '[.[] | .age]')) / count(jq(/players, '[.[] | .age]'))
 ```
+
+### JavaScript formulas
+
+When the logic outgrows a jq one-liner, or needs more than one part of the
+document, write the formula as a JavaScript function:
+
+```
+js(name = /pointer, other = /another/pointer, ...) { function body }
+```
+
+Each parameter is bound to the plain value at its pointer — a pointer to an
+object hands the function that whole subtree, with formulas resolved — and
+the value the body returns becomes the formula's value. Any number of
+parameters is allowed, including none.
+
+```sh
+curl -X PUT localhost:8080/doc/owner -H 'content-type: application/json' \
+  -d "{\"\$formula\": \"js(bug = /bugzilla/b1, lead = /team/lead) { if (bug.owner == lead.name) return 'joebob' }\"}"
+```
+
+- **Dependencies** are the parameter pointers: the formula re-evaluates when
+  anything at or under any of them changes, and a parameter whose subtree
+  contains the formula itself is a cycle (HTTP 422). Pointers are full
+  paths; quote one that contains whitespace, `,` or `)` (`a = "/my key"`).
+- **Values cross as JSON.** A pointer that resolves to nothing is passed as
+  `undefined`. The result is converted as `JSON.stringify` would write it
+  (`toJSON` is honored, so a `Date` becomes an ISO string; inside objects and
+  arrays, `undefined`, functions and non-finite numbers are dropped or
+  become `null`). Returning nothing yields `null`. A top-level `NaN`,
+  `Infinity`, function, symbol, `BigInt` or `Promise` is an error.
+- **Errors** — a thrown exception, a syntax error in the body, an
+  unrepresentable result — surface as `"#ERR: js: ..."` values and heal like
+  any other formula error. Only a malformed parameter list rejects the write
+  (HTTP 400).
+- **Sandbox.** The body runs in [Boa], a pure-Rust engine, in strict mode,
+  in a fresh context per evaluation: no I/O, timers, modules or
+  `eval`/`Function`, and nothing carries over from one evaluation to the
+  next. Results depend only on the body and its inputs: `Math.random` is
+  removed, `Date.now()` is `0`, and local time is UTC.
+- **Limits.** One evaluation may run 1,000,000 bytecode instructions and
+  nest 256 calls; the body may be 8 KiB with 1,024 opening brackets; the
+  result may be 4 MiB of JSON. A 5-second wall-clock limit backstops work
+  the instruction count cannot see (for example a pathological regular
+  expression). Exceeding any of them is an `#ERR` value, not a failed or
+  hung commit. These limits contain mistakes, not attackers — engine
+  built-ins can still exhaust memory or the native stack — so grant the
+  `formula` permission only to callers you would trust with the process.
+
+The `js(...) { ... }` form is a whole formula; it does not combine with the
+operators and functions above. To build on its result, point another
+formula at it.
+
+[Boa]: https://boajs.dev
 
 ## Using it as a library
 
